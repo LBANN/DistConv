@@ -816,7 +816,7 @@ def distconv_backward(
     return grad_in_tensor, grad_weight, grad_bias
 
 
-@register_dispatch(torch.ops.aten.transpose.int)
+@register_dispatch(torch.ops.aten.transpose.int, torch.ops.aten.clone.default)
 def _distconv_preserve_padding(func: Callable, args: Tuple, kwargs: Dict) -> "DCTensor":
     tensor = args[0]
     result = DCTensor(func(tensor._tensor, *args[1:], **kwargs), tensor._parallel_strategy)

@@ -610,6 +610,23 @@ def distconv_forward(func: Callable, args: Tuple, kwargs: Dict) -> "DCTensor":
                 )
                 padding[shard_dim_i - 2] = tensor._periodic_shard_padding[i]
 
+    # check for convNd_weight during double backprop
+    if (
+        weight.shape[shard_dim[0]] * dilation[shard_dim[0] - 2]
+        == tensor.shape[shard_dim[0]]
+    ):
+        args[0] = args[0].to_replicate()
+        args[1] = args[1].to_replicate()
+
+        # Note: DDP already scales the gradients by the world size
+        grad_reduction_factor = parallel_strategy.ddp_ranks
+        grad_reduction_factor = dist.get_world_size() / grad_reduction_factor
+
+        grad_w = DCTensor(func(*args, **kwargs), tensor._parallel_strategy)
+        grad_w._is_periodic = tensor._is_periodic
+        grad_w._periodic_shard_padding = tensor._periodic_shard_padding
+        return grad_w / grad_reduction_factor
+
     # Unwrap the underlying tensor from the DCTensor
     torch_tensor = tensor._tensor
 

@@ -24,12 +24,14 @@ def generate_configs():
 
 
 @pytest.mark.parametrize(*generate_configs())
+@pytest.mark.parametrize("padding_mode", ["zeros", "circular"])
 def test_double_backprop_gradientloss(
     parallel_strategy: ParallelStrategy,
     ndims: int,
     shard_dim: int,
     kernel_size: int,
     num_shards: int,
+    padding_mode: str,
     device: torch.device,
 ):
     """
@@ -53,6 +55,7 @@ def test_double_backprop_gradientloss(
         padding=kernel_size // 2,
         bias=False,
         stride=1,
+        padding_mode=padding_mode,
     )
 
     # Initialize the input tensor and convolution layer
@@ -100,12 +103,14 @@ def test_double_backprop_gradientloss(
 
 
 @pytest.mark.parametrize(*generate_configs())
+@pytest.mark.parametrize("padding_mode", ["zeros", "circular"])
 def test_double_backprop_combinedloss(
     parallel_strategy: ParallelStrategy,
     ndims: int,
     shard_dim: int,
     kernel_size: int,
     num_shards: int,
+    padding_mode: str,
     device: torch.device,
 ):
     """
@@ -129,6 +134,7 @@ def test_double_backprop_combinedloss(
         padding=kernel_size // 2,
         bias=False,
         stride=1,
+        padding_mode=padding_mode,
     )
 
     # Initialize the input tensor and convolution layer

@@ -610,6 +610,33 @@ def distconv_forward(func: Callable, args: Tuple, kwargs: Dict) -> "DCTensor":
                 )
                 padding[shard_dim_i - 2] = tensor._periodic_shard_padding[i]
 
+    # check for convNd_weight during double backprop
+    if (
+        isinstance(weight, DCTensor)
+        and weight.shape[shard_dim[0]] * dilation[shard_dim[0] - 2]
+        == tensor.shape[shard_dim[0]]
+    ):
+        args[0] = args[0].to_replicate()
+        args[1] = args[1].to_replicate()
+
+        # Materialize the deferred circular padding at the global boundaries.
+        if any(is_periodic):
+            circular_pad = [0] * (2 * ndims)
+            for i, dim in enumerate(shard_dim):
+                if is_periodic[i]:
+                    pad_index = 2 * (tensor.ndim - 1 - dim)
+                    width = tensor._periodic_shard_padding[i]
+                    circular_pad[pad_index : pad_index + 2] = [width, width]
+                    padding[dim - 2] = 0
+            args[0] = torch.nn.functional.pad(args[0], circular_pad, mode="circular")
+
+        # Note: DDP already scales the gradients by the world size
+        grad_reduction_factor = parallel_strategy.ddp_ranks
+        grad_reduction_factor = dist.get_world_size() / grad_reduction_factor
+
+        grad_w = DCTensor(func(*args, **kwargs), tensor._parallel_strategy)
+        return grad_w / grad_reduction_factor
+
     # Unwrap the underlying tensor from the DCTensor
     torch_tensor = tensor._tensor
 
@@ -780,9 +807,27 @@ def distconv_backward(
 
         # Wrap the gradient input tensor in a DCTensor
         grad_in_tensor = DCTensor(grad_in_tensor, parallel_strategy)
+        # Double backward convolves its incoming gradient using the same
+        # deferred padding as the original convolution input.
+        grad_in_tensor._is_periodic = is_periodic
+        grad_in_tensor._periodic_shard_padding = input_tensor._periodic_shard_padding
 
     # Return the gradients with respect to the input tensor, weight, and bias
     return grad_in_tensor, grad_weight, grad_bias
+
+
+@register_dispatch(torch.ops.aten.transpose.int, torch.ops.aten.clone.default)
+def _distconv_preserve_padding(func: Callable, args: Tuple, kwargs: Dict) -> "DCTensor":
+    tensor = args[0]
+    result = DCTensor(func(tensor._tensor, *args[1:], **kwargs), tensor._parallel_strategy)
+    # The double-backward weight convolution swaps batch and channel axes.
+    # Deferred padding remains valid when the shard axes stay in place.
+    if func != torch.ops.aten.transpose.int or all(
+        dim % tensor.ndim not in tensor._parallel_strategy.shard_dim for dim in args[1:]
+    ):
+        result._is_periodic = tensor._is_periodic
+        result._periodic_shard_padding = tensor._periodic_shard_padding
+    return result
 
 
 class _StrategyReference:
@@ -1077,10 +1122,13 @@ class _FromTensor(Function):
 
     @staticmethod
     def forward(ctx, tensor: torch.Tensor, parallel_strategy: ParallelStrategy):
+        ctx.parallel_strategy = parallel_strategy
         return DCTensor(tensor, parallel_strategy)
 
     @staticmethod
     def backward(ctx, grad: DCTensor):
+        if not isinstance(grad, DCTensor):
+            grad = DCTensor.from_shard(grad, ctx.parallel_strategy)
         return _ToTensor.apply(grad), None
 
 
@@ -1098,13 +1146,18 @@ class _ToTensor(Function):
     @staticmethod
     def forward(ctx, dc_tensor: DCTensor):
         ctx.parallel_strategy = dc_tensor._parallel_strategy
+        ctx._is_periodic = dc_tensor._is_periodic
+        ctx._periodic_shard_padding = dc_tensor._periodic_shard_padding
         # Need to alias the tensor to prevent the returned inner tensor from
         # creating circular references when its grad_fn gets modified
         return torch.Tensor(dc_tensor._tensor)
 
     @staticmethod
     def backward(ctx, grad: torch.Tensor):
-        return _FromTensor.apply(grad, ctx.parallel_strategy)
+        result = _FromTensor.apply(grad, ctx.parallel_strategy)
+        result._is_periodic = ctx._is_periodic
+        result._periodic_shard_padding = ctx._periodic_shard_padding
+        return result
 
 
 # Dynamo may inline F.pad and reach the underlying C entry point

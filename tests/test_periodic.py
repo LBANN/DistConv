@@ -92,3 +92,21 @@ def test_periodic(
     assert fp32_allclose(ref_conv_grad, dc_conv_grad)
 
     cleanup_parallel_strategy(parallel_strategy)
+
+
+def test_periodic_padding_survives_clone(device: torch.device):
+    parallel_strategy = ParallelStrategy(
+        num_shards=dist.get_world_size(), device_type=device.type
+    )
+    x = torch.arange(16, device=device, dtype=torch.float32).reshape(1, 1, 16)
+    kernel = torch.ones(1, 1, 3, device=device)
+    pad = torch.nn.functional.pad
+    conv1d = torch.nn.functional.conv1d
+    expected = conv1d(pad(x, (1, 1), mode="circular"), kernel)
+
+    sharded = DCTensor.distribute(x, parallel_strategy)
+    padded = pad(sharded, (1, 1), mode="circular")
+    actual = conv1d(padded.clone(), kernel).to_replicate()
+
+    fp32_allclose(actual, expected)
+    cleanup_parallel_strategy(parallel_strategy)

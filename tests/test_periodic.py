@@ -92,3 +92,44 @@ def test_periodic(
     assert fp32_allclose(ref_conv_grad, dc_conv_grad)
 
     cleanup_parallel_strategy(parallel_strategy)
+
+
+@pytest.mark.parametrize(
+    "shard_dim,circular_dim",
+    [
+        (0, 1),
+        (1, 0),
+        (0, 0),
+        (1, 1),
+    ],
+)
+def test_mixed_padding(shard_dim, circular_dim, device: torch.device):
+    def mixed_padding(x, circular_padding):
+        extended_padding = []
+        [extended_padding.extend([i, i]) for i in reversed(circular_padding)]
+        x = torch.nn.functional.pad(x, extended_padding, mode="circular")
+        return x
+
+    parallel_strategy = ParallelStrategy(
+        num_shards=dist.get_world_size(),
+        device_type=device.type,
+        shard_dim=shard_dim + 2,
+    )
+    ndims = 2
+    shape = [1, 1] + [64] * ndims
+    circular_padding = [0, 0]
+    const_padding = [1, 1]
+    circular_padding[circular_dim] = 1
+    const_padding[circular_dim] = 0
+
+    x = torch.randn(*shape, device=device, requires_grad=True)
+    kernel = torch.ones(1, 1, 3, 3, device=device)
+    conv2d = torch.nn.functional.conv2d
+    expected = conv2d(mixed_padding(x, circular_padding), kernel, padding=const_padding)
+
+    sharded = DCTensor.distribute(x, parallel_strategy)
+    padded = mixed_padding(sharded, circular_padding)
+    actual = conv2d(padded, kernel, padding=const_padding).to_replicate()
+
+    fp32_allclose(actual, expected)
+    cleanup_parallel_strategy(parallel_strategy)

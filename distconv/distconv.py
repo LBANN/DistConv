@@ -1157,8 +1157,11 @@ def distconv_circular_pad(
             assert shard_pad_minus == shard_pad_plus, (
                 "Periodic padding must be symmetric on sharded dimension"
             )
+            if shard_pad_minus > 0:
+                is_periodic[i] = True
+            else:
+                is_periodic[i] = False
             shard_padding[i] = shard_pad_minus
-            is_periodic[i] = True
 
             # Disable padding on shard dimension for F.pad
             pad_list[shard_pad_start_idx] = 0

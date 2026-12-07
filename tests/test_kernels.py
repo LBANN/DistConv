@@ -1,0 +1,436 @@
+"""Tests for custom kernels registered for the local phases of distributed ops."""
+
+from collections import Counter
+from copy import deepcopy
+from typing import Optional, Sequence
+
+import pytest
+import torch
+import torch.distributed as dist
+import torch.nn as nn
+import torch.nn.functional as F
+from utils import cleanup_parallel_strategy, fp32_allclose
+
+from distconv import DCTensor, ParallelStrategy, kernels
+from distconv.distconv import infer_contiguous_format
+from distconv.norm import (
+    group_norm_apply,
+    group_norm_backward,
+    group_norm_backward_sums,
+    group_norm_forward,
+    group_norm_input_grad,
+    group_norm_stats,
+)
+
+PHASES = [
+    group_norm_stats,
+    group_norm_apply,
+    group_norm_backward_sums,
+    group_norm_input_grad,
+]
+
+
+@pytest.fixture(scope="module")
+def parallel_strategy(device: torch.device):
+    ps = ParallelStrategy(num_shards=dist.get_world_size(), device_type=device.type)
+    yield ps
+    cleanup_parallel_strategy(ps)
+
+
+@pytest.fixture(autouse=True)
+def no_leaked_kernels():
+    yield
+    for phase in PHASES:
+        assert phase.kernels() == []
+
+
+def make_input(device, memory_format=torch.contiguous_format):
+    x = torch.randn(2, 8, 16, 8, 4, device=device) * 3 + 1
+    return x.contiguous(memory_format=memory_format)
+
+
+def run_group_norm(norm: nn.Module, x: torch.Tensor, parallel_strategy, seed: int = 0):
+    """Forward and backward of a group norm on a DCTensor; returns the local results."""
+    norm.zero_grad(set_to_none=True)
+    dcx = DCTensor.distribute(x, parallel_strategy).requires_grad_()
+    dcy = norm(dcx)
+    torch.manual_seed(seed)
+    grad = torch.randn_like(dcy._tensor)
+    dcy.backward(DCTensor.from_shard(grad, parallel_strategy))
+    return (
+        dcy._tensor.detach(),
+        dcx.grad._tensor,
+        norm.weight.grad.clone(),
+        norm.bias.grad.clone(),
+    )
+
+
+def counting(phase: kernels.Phase, counts: Counter):
+    """A kernel that counts its calls and delegates to the default."""
+
+    def impl(*args, **kwargs):
+        counts[phase] += 1
+        return phase.default(*args, **kwargs)
+
+    return impl
+
+
+def assert_equal(actual, expected):
+    for a, e in zip(actual, expected):
+        assert torch.equal(a, e)
+
+
+def test_override_invoked_and_bitwise_equal(parallel_strategy, device):
+    norm = nn.GroupNorm(2, 8).to(device)
+    x = make_input(device)
+    with kernels.default_kernels():
+        expected = run_group_norm(norm, x, parallel_strategy)
+
+    counts = Counter()
+    handles = [p.register(counting(p, counts)) for p in PHASES]
+    try:
+        actual = run_group_norm(norm, x, parallel_strategy)
+    finally:
+        for handle in handles:
+            handle.remove()
+    assert counts == Counter({p: 1 for p in PHASES})
+    assert_equal(actual, expected)
+
+
+def test_predicate_decline_uses_default(parallel_strategy, device):
+    def never(*args, **kwargs):
+        raise AssertionError("declined kernel called")
+
+    norm = nn.GroupNorm(2, 8).to(device)
+    x = make_input(device)
+    expected = run_group_norm(norm, x, parallel_strategy)
+    seen = []
+
+    def predicate(*args, **kwargs):
+        seen.append(args[0].shape)
+        return False
+
+    handles = [p.register(never, predicate=predicate) for p in PHASES]
+    try:
+        actual = run_group_norm(norm, x, parallel_strategy)
+    finally:
+        for handle in handles:
+            handle.remove()
+    assert len(seen) == len(PHASES)
+    assert_equal(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "memory_format", [torch.contiguous_format, torch.channels_last_3d]
+)
+def test_providers_coexist_by_predicate(parallel_strategy, device, memory_format):
+    """One provider serves channels-last inputs and another contiguous ones."""
+
+    def is_channels_last(x, *args, **kwargs):
+        return x.is_contiguous(memory_format=torch.channels_last_3d)
+
+    def is_contiguous(x, *args, **kwargs):
+        return x.is_contiguous()
+
+    cl_counts, contig_counts = Counter(), Counter()
+    handles = []
+    for p in PHASES:
+        handles.append(
+            p.register(counting(p, cl_counts), predicate=is_channels_last, name="cl")
+        )
+        handles.append(
+            p.register(
+                counting(p, contig_counts), predicate=is_contiguous, name="contig"
+            )
+        )
+    try:
+        run_group_norm(
+            nn.GroupNorm(2, 8).to(device),
+            make_input(device, memory_format),
+            parallel_strategy,
+        )
+    finally:
+        for handle in handles:
+            handle.remove()
+    served, idle = (
+        (cl_counts, contig_counts)
+        if memory_format == torch.channels_last_3d
+        else (contig_counts, cl_counts)
+    )
+    assert served == Counter({p: 1 for p in PHASES})
+    assert not idle
+
+
+def test_selection_order(device):
+    phase = group_norm_stats
+    x = torch.randn(2, 4, 8, device=device)
+
+    def a(*args):
+        pass
+
+    def b(*args):
+        pass
+
+    def c(*args):
+        pass
+
+    ha = phase.register(a, priority=1, name="a")
+    hb = phase.register(b, name="b")
+    try:
+        # Higher priority wins regardless of registration order
+        assert phase.select(x, 2) is a
+        assert phase.kernels() == ["a", "b"]
+        # Among equal priorities, the most recent registration wins
+        hc = phase.register(c, priority=1, name="c")
+        assert phase.select(x, 2) is c
+        hc.remove()
+        assert phase.select(x, 2) is a
+
+        # Scoped overrides take precedence and are removed on exit
+        with phase.override(c):
+            assert phase.select(x, 2) is c
+            with kernels.default_kernels():
+                assert phase.select(x, 2) is phase.default
+            assert phase.select(x, 2) is c
+        assert phase.select(x, 2) is a
+    finally:
+        ha.remove()
+        hb.remove()
+    hb.remove()  # Removing twice has no effect
+    assert phase.select(x, 2) is phase.default
+
+
+def test_decorator_and_phase_lookup(device):
+    assert kernels.get_phase("group_norm.stats") is group_norm_stats
+    assert "group_norm.stats" in kernels.phases()
+    with pytest.raises(ValueError):
+        kernels.get_phase("group_norm.nonexistent")
+    with pytest.raises(ValueError):
+
+        @kernels.phase("group_norm.stats")
+        def duplicate(*args):
+            pass
+
+    # A phase has its default's docstring, which documents the phase's contract
+    assert group_norm_stats.__doc__ == group_norm_stats.default.__doc__
+
+    @group_norm_stats.register(name="decorated")
+    def decorated(*args):
+        pass
+
+    try:
+        assert callable(decorated)
+        assert group_norm_stats.kernels() == ["decorated"]
+    finally:
+        # A decorator registration has no handle; clear it for the leak check
+        group_norm_stats._entries.clear()
+
+
+# An independent implementation of the forward phases, for mixing with the default backward phases
+# and vice versa
+
+
+def float64_stats(x: torch.Tensor, num_groups: int):
+    xg = x.unflatten(1, (num_groups, -1)).flatten(2).double()
+    mean = xg.mean(-1, keepdim=True)
+    m2 = (xg - mean).square().sum(-1)
+    return mean.squeeze(-1).float(), m2.float()
+
+
+def float64_apply(x, mean, rstd, weight, bias, activation, out_dtype):
+    N, C = x.shape[:2]
+    G = mean.size(1)
+    stat_shape = (N, G) + (1,) * (x.dim() - 1)
+    xg = x.unflatten(1, (G, C // G)).double()
+    y = (
+        (xg - mean.double().view(stat_shape)) * rstd.double().view(stat_shape)
+    ).flatten(1, 2)
+    shape = (1, C) + (1,) * (x.dim() - 2)
+    if weight is not None:
+        y = y * weight.double().view(shape)
+    if bias is not None:
+        y = y + bias.double().view(shape)
+    if activation == "relu":
+        y = y.clamp_min(0)
+    return y.to(out_dtype).contiguous(memory_format=infer_contiguous_format(x))
+
+
+def float64_backward_sums(
+    grad_out, x, mean, rstd, weight, bias, activation, output_mask
+):
+    args = (grad_out.double(), x.double(), mean.double(), rstd.double())
+    sums = group_norm_backward_sums.default(
+        *args,
+        None if weight is None else weight.double(),
+        None if bias is None else bias.double(),
+        activation,
+        output_mask,
+    )
+    out = [None if s is None else s.float() for s in sums]
+    if out[2] is not None:
+        out[2] = out[2].to(weight.dtype)
+    return tuple(out)
+
+
+def float64_input_grad(
+    grad_out, x, mean, rstd, weight, bias, mean_dxhat, mean_dxhat_xhat, activation
+):
+    dx = group_norm_input_grad.default(
+        grad_out.double(),
+        x.double(),
+        mean.double(),
+        rstd.double(),
+        None if weight is None else weight.double(),
+        None if bias is None else bias.double(),
+        mean_dxhat.double(),
+        mean_dxhat_xhat.double(),
+        activation,
+    )
+    return dx.to(x.dtype).contiguous(memory_format=infer_contiguous_format(x))
+
+
+FLOAT64_KERNELS = {
+    group_norm_stats: float64_stats,
+    group_norm_apply: float64_apply,
+    group_norm_backward_sums: float64_backward_sums,
+    group_norm_input_grad: float64_input_grad,
+}
+
+
+@pytest.mark.parametrize("custom_phases", [PHASES[:2], PHASES[2:], PHASES[::2]])
+def test_mixed_providers(
+    parallel_strategy, device, custom_phases: Sequence[kernels.Phase]
+):
+    """Kernels for some phases and the defaults for the others give the same results."""
+    norm = nn.GroupNorm(2, 8).to(device)
+    x = make_input(device)
+    expected = run_group_norm(norm, x, parallel_strategy)
+    handles = [p.register(FLOAT64_KERNELS[p]) for p in custom_phases]
+    try:
+        actual = run_group_norm(norm, x, parallel_strategy)
+    finally:
+        for handle in handles:
+            handle.remove()
+    for a, e in zip(actual, expected):
+        assert fp32_allclose(a, e)
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_fused_relu(parallel_strategy, device, custom: bool):
+    """The activation argument of the phases, which the aten handlers do not use."""
+    norm = nn.GroupNorm(2, 8).to(device)
+    nn.init.normal_(norm.weight)
+    nn.init.normal_(norm.bias)
+    x = make_input(device).requires_grad_()
+    ref_y = F.relu(norm(x))
+    grad_y = torch.randn_like(ref_y)
+    ref_y.backward(grad_y)
+
+    rank = dist.get_rank()
+    world = dist.get_world_size()
+    local_x = x.detach().chunk(world, dim=2)[rank]
+    local_grad = grad_y.chunk(world, dim=2)[rank]
+    groups = parallel_strategy.shard_groups()
+    handles = [p.register(FLOAT64_KERNELS[p]) for p in PHASES] if custom else []
+    try:
+        y, mean, rstd = group_norm_forward(
+            local_x, norm.weight, norm.bias, 2, norm.eps, groups, activation="relu"
+        )
+        grad_in, grad_weight, grad_bias = group_norm_backward(
+            local_grad,
+            local_x,
+            mean,
+            rstd,
+            norm.weight,
+            2,
+            [True, True, True],
+            groups,
+            bias=norm.bias,
+            activation="relu",
+        )
+    finally:
+        for handle in handles:
+            handle.remove()
+    dist.all_reduce(grad_weight)
+    dist.all_reduce(grad_bias)
+    assert fp32_allclose(y, ref_y.detach().chunk(world, dim=2)[rank])
+    assert fp32_allclose(grad_in, x.grad.chunk(world, dim=2)[rank])
+    assert fp32_allclose(grad_weight, norm.weight.grad)
+    assert fp32_allclose(grad_bias.to(norm.bias.dtype), norm.bias.grad)
+
+
+# A compile-safe custom kernel: the default phases wrapped in custom ops with fake implementations
+
+_compiled_calls = Counter()
+
+
+@torch.library.custom_op("distconv_test_registry::gn_stats", mutates_args=())
+def _op_stats(x: torch.Tensor, num_groups: int) -> tuple[torch.Tensor, torch.Tensor]:
+    _compiled_calls["stats"] += 1
+    return group_norm_stats.default(x, num_groups)
+
+
+@_op_stats.register_fake
+def _(x, num_groups):
+    stat = x.new_empty(
+        (x.size(0), num_groups), dtype=torch.promote_types(x.dtype, torch.float32)
+    )
+    return stat, torch.empty_like(stat)
+
+
+@torch.library.custom_op("distconv_test_registry::gn_apply", mutates_args=())
+def _op_apply(
+    x: torch.Tensor,
+    mean: torch.Tensor,
+    rstd: torch.Tensor,
+    weight: Optional[torch.Tensor],
+    bias: Optional[torch.Tensor],
+    activation: Optional[str],
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    _compiled_calls["apply"] += 1
+    return group_norm_apply.default(x, mean, rstd, weight, bias, activation, out_dtype)
+
+
+@_op_apply.register_fake
+def _(x, mean, rstd, weight, bias, activation, out_dtype):
+    return torch.empty_like(x, dtype=out_dtype)
+
+
+@pytest.fixture
+def parallel_strategy_unsharded(device: torch.device):
+    ps = ParallelStrategy(num_shards=1, device_type=device.type)
+    yield ps
+    cleanup_parallel_strategy(ps)
+
+
+def test_compile_with_custom_kernel(parallel_strategy_unsharded, device):
+    """
+    Custom kernels that are custom ops run inside a compiled graph. Unsharded, since compiling
+    the cross-shard reduction of group norm statistics is not yet supported (independently of
+    custom kernels).
+    """
+    parallel_strategy = parallel_strategy_unsharded
+    torch._dynamo.reset()
+    torch.manual_seed(123)
+    norm = nn.GroupNorm(2, 8).to(device)
+    compiled = torch.compile(deepcopy(norm), backend="inductor", fullgraph=True)
+    x = make_input(device)
+    expected = run_group_norm(norm, x, parallel_strategy)
+
+    _compiled_calls.clear()
+    handles = [
+        group_norm_stats.register(_op_stats),
+        group_norm_apply.register(_op_apply),
+    ]
+    try:
+        for _ in range(2):
+            actual = run_group_norm(compiled, x, parallel_strategy)
+            for a, e in zip(actual, expected):
+                assert fp32_allclose(a, e)
+    finally:
+        for handle in handles:
+            handle.remove()
+        torch._dynamo.reset()
+    # The custom kernels ran inside the compiled graph on every call
+    assert _compiled_calls == Counter(stats=2, apply=2)

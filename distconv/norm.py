@@ -2,10 +2,14 @@
 Distributed normalization (group and instance norm) for DCTensor. Layer norm is supported only
 over unsharded dimensions, where it is local to each shard.
 
-The kernels in the first section operate on local (unwrapped) tensors. ``groups`` is a list of
-process groups, one per sharded dimension being normalized over; statistics are combined across
+Group normalization is split into local phases (statistics and normalization in the forward
+pass, gradient sums and the input gradient in the backward pass), with the statistics and sums
+combined across shards in between. The default implementations of the phases in the first section
+operate on local (unwrapped) tensors, and custom kernels may be registered for each of them (see
+distconv.kernels). The second section combines the phases with communication: ``groups`` is a list
+of process groups, one per sharded dimension being normalized over; statistics are combined across
 each group in turn. Since the combination is associative, reducing one mesh dimension at a time is
-exact. The second section registers the DCTensor handlers that invoke these kernels.
+exact. The third section registers the DCTensor handlers that invoke these functions.
 
 Precision: the output and input gradient have the input dtype, and the parameter gradients have
 the parameter dtype, as in native PyTorch. The computation and the statistics saved for the
@@ -32,6 +36,7 @@ from .distconv import (
     register_dispatch,
     register_function,
 )
+from . import kernels
 from .utils import signature_from_schema
 
 
@@ -64,48 +69,186 @@ def _merge_var_mean(
     return total, mean, m2
 
 
-def sharded_var_mean(
-    x: torch.Tensor, dims: Tuple[int, ...], groups: List[dist.ProcessGroup]
+def _grouped(x: torch.Tensor, num_groups: int) -> torch.Tensor:
+    """View ``x`` with the channels split into (num_groups, channels per group)."""
+    return x.unflatten(1, (num_groups, x.size(1) // num_groups))
+
+
+def _group_numel(x: torch.Tensor, num_groups: int) -> int:
+    """Number of local elements in each group of ``x``."""
+    return x.size(1) // num_groups * prod(x.shape[2:])
+
+
+def _stat_view(stat: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    """View an (N, G) statistic so that it broadcasts against the grouped input."""
+    return stat.view(stat.shape + (1,) * (x.dim() - 2))
+
+
+def _grad_wrt_normalized(
+    dyg: torch.Tensor,
+    xhat: torch.Tensor,
+    weight: Optional[torch.Tensor],
+    bias: Optional[torch.Tensor],
+    activation: Optional[str],
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """
-    Compute the mean and biased variance of ``x`` over ``dims`` across all shards.
+    Return the gradient with respect to the affine output (gated by the activation) and with
+    respect to the normalized input, both grouped and in the accumulation dtype.
+    """
+    num_groups, group_size = xhat.shape[1:3]
+    weight_shape = (num_groups, group_size) + (1,) * (xhat.dim() - 3)
+    if activation == "relu":
+        pre = xhat
+        if weight is not None:
+            pre = pre * weight.view(weight_shape)
+        if bias is not None:
+            pre = pre + bias.view(weight_shape)
+        # Spelled as in threshold_backward, which passes the gradient of a NaN input
+        dyg = torch.where(pre <= 0, 0, dyg)
+    elif activation is not None:
+        raise ValueError(f"DistConv: unsupported group norm activation {activation!r}")
+    dxhat = dyg if weight is None else dyg * weight.view(weight_shape)
+    return dyg, dxhat
+
+
+# Local phases of group normalization, declared with their default implementations. Custom kernels
+# may be registered for each phase with its register method (see distconv.kernels). The statistics
+# are (N, G) in the accumulation dtype (at least float32), and the outputs have the input's memory
+# format.
+
+
+@kernels.phase("group_norm.stats")
+def group_norm_stats(
+    x: torch.Tensor, num_groups: int
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Local statistics of each group of ``x`` (the ``group_norm.stats`` phase).
 
     Returns:
-        Tuple[torch.Tensor, torch.Tensor]: The global mean and variance (keepdim, accumulation dtype).
+        Tuple[torch.Tensor, torch.Tensor]: The mean and the sum of squared deviations from it
+        (M2) over the local elements of each group, (N, G) in the accumulation dtype. Both are
+        NaN for an empty shard.
     """
-    x = x.to(_acc_dtype(x.dtype))
-    var, mean = torch.var_mean(x, dim=dims, keepdim=True, correction=0)
-    local_count = prod(x.size(d) for d in dims)
-    m2 = var * local_count
-    count = torch.full_like(mean, local_count)
-    for group in groups:
-        count, mean, m2 = _merge_var_mean(count, mean, m2, group)
-    return mean, m2 / count
+    xg = _grouped(x, num_groups).to(_acc_dtype(x.dtype))
+    dims = tuple(range(2, xg.dim()))
+    var, mean = torch.var_mean(xg, dim=dims, correction=0)
+    return mean, var * _group_numel(x, num_groups)
 
 
-def _sharded_input_grad(
-    dxhat: torch.Tensor,
-    xhat: torch.Tensor,
+@kernels.phase("group_norm.apply")
+def group_norm_apply(
+    x: torch.Tensor,
+    mean: torch.Tensor,
     rstd: torch.Tensor,
-    dims: Tuple[int, ...],
-    groups: List[dist.ProcessGroup],
+    weight: Optional[torch.Tensor],
+    bias: Optional[torch.Tensor],
+    activation: Optional[str],
+    out_dtype: torch.dtype,
 ) -> torch.Tensor:
     """
-    Gradient of a normalization with respect to its input, given the gradient with respect to the
-    normalized input ``dxhat``. The required means over ``dims`` are reduced across all shards.
+    Normalize ``x`` with the given (global) statistics, apply the affine transformation and the
+    activation (None or "relu"), and round to ``out_dtype`` (the ``group_norm.apply`` phase).
+
+    Returns:
+        torch.Tensor: The output, in ``out_dtype`` and the input's memory format.
     """
-    count = prod(dxhat.size(d) for d in dims)
-    sums = torch.stack(
-        [
-            dxhat.sum(dim=dims, keepdim=True),
-            (dxhat * xhat).sum(dim=dims, keepdim=True),
-            torch.full_like(rstd, count),
-        ]
+    N, C = x.shape[:2]
+    xg = _grouped(x, mean.size(1))
+    out = ((xg - _stat_view(mean, xg)) * _stat_view(rstd, xg)).flatten(1, 2)
+    affine_shape = (1, C) + (1,) * (x.dim() - 2)
+    if weight is not None:
+        out = out * weight.view(affine_shape)
+    if bias is not None:
+        out = out + bias.view(affine_shape)
+    if activation == "relu":
+        out = torch.relu(out)
+    elif activation is not None:
+        raise ValueError(f"DistConv: unsupported group norm activation {activation!r}")
+    return out.to(out_dtype).contiguous(memory_format=infer_contiguous_format(x))
+
+
+@kernels.phase("group_norm.backward_sums")
+def group_norm_backward_sums(
+    grad_out: torch.Tensor,
+    x: torch.Tensor,
+    mean: torch.Tensor,
+    rstd: torch.Tensor,
+    weight: Optional[torch.Tensor],
+    bias: Optional[torch.Tensor],
+    activation: Optional[str],
+    output_mask: Sequence[bool],
+) -> Tuple[
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+    Optional[torch.Tensor],
+]:
+    """
+    Local sums for the backward pass (the ``group_norm.backward_sums`` phase). ``dxhat`` is the
+    gradient with respect to the normalized input, and ``xhat`` the normalized input.
+
+    Returns:
+        Tuple: The sums of ``dxhat`` and ``dxhat * xhat`` over the local elements of each group
+        ((N, G), accumulation dtype; None unless ``output_mask[0]``), and the local partial
+        weight gradient (C, weight dtype; None unless ``output_mask[1]`` and there is a weight)
+        and bias gradient (C, at least float32 and cast by autograd; None unless
+        ``output_mask[2]``).
+    """
+    acc = _acc_dtype(x.dtype)
+    xg = _grouped(x, mean.size(1)).to(acc)
+    dyg = _grouped(grad_out, mean.size(1)).to(acc)
+    xhat = (xg - _stat_view(mean, xg).to(acc)) * _stat_view(rstd, xg).to(acc)
+    dyg, dxhat = _grad_wrt_normalized(dyg, xhat, weight, bias, activation)
+
+    sum_dxhat = sum_dxhat_xhat = grad_weight = grad_bias = None
+    if output_mask[0]:
+        dims = tuple(range(2, xg.dim()))
+        sum_dxhat = dxhat.sum(dim=dims)
+        sum_dxhat_xhat = (dxhat * xhat).sum(dim=dims)
+    param_dims = (0,) + tuple(range(3, xg.dim()))
+    if output_mask[1] and weight is not None:
+        grad_weight = (dyg * xhat).sum(dim=param_dims).flatten().to(weight.dtype)
+    if output_mask[2]:
+        grad_bias = dyg.sum(dim=param_dims).flatten()
+    return sum_dxhat, sum_dxhat_xhat, grad_weight, grad_bias
+
+
+@kernels.phase("group_norm.input_grad")
+def group_norm_input_grad(
+    grad_out: torch.Tensor,
+    x: torch.Tensor,
+    mean: torch.Tensor,
+    rstd: torch.Tensor,
+    weight: Optional[torch.Tensor],
+    bias: Optional[torch.Tensor],
+    mean_dxhat: torch.Tensor,
+    mean_dxhat_xhat: torch.Tensor,
+    activation: Optional[str],
+) -> torch.Tensor:
+    """
+    Gradient with respect to the input (the ``group_norm.input_grad`` phase), given the global
+    means of ``dxhat`` and ``dxhat * xhat`` over each group.
+
+    Returns:
+        torch.Tensor: The input gradient, in the input's dtype and memory format.
+    """
+    acc = _acc_dtype(x.dtype)
+    xg = _grouped(x, mean.size(1)).to(acc)
+    dyg = _grouped(grad_out, mean.size(1)).to(acc)
+    rstd = _stat_view(rstd, xg).to(acc)
+    xhat = (xg - _stat_view(mean, xg).to(acc)) * rstd
+    _, dxhat = _grad_wrt_normalized(dyg, xhat, weight, bias, activation)
+    grad_in = rstd * (
+        dxhat - (_stat_view(mean_dxhat, xg) + xhat * _stat_view(mean_dxhat_xhat, xg))
     )
-    for group in groups:
-        dist.all_reduce(sums, group=group)
-    sum_dxhat, sum_dxhat_xhat, count = sums.unbind(0)
-    return rstd * (dxhat - (sum_dxhat + xhat * sum_dxhat_xhat) / count)
+    return (
+        grad_in.flatten(1, 2)
+        .to(x.dtype)
+        .contiguous(memory_format=infer_contiguous_format(x))
+    )
+
+
+# Distributed group normalization, combining the local phases with communication
 
 
 def group_norm_forward(
@@ -115,11 +258,13 @@ def group_norm_forward(
     num_groups: int,
     eps: float,
     groups: List[dist.ProcessGroup],
+    activation: Optional[str] = None,
+    out_dtype: Optional[torch.dtype] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
-    Distributed equivalent of ``aten.native_group_norm``. The computation and the returned
-    statistics are in the accumulation dtype (at least fp32), and the output is in the input
-    dtype.
+    Distributed equivalent of ``aten.native_group_norm``, with an optional fused activation. The
+    computation and the returned statistics are in the accumulation dtype (at least fp32), and
+    the output is in ``out_dtype`` (by default the input dtype).
 
     The statistics are saved for the backward pass, which reconstructs the normalized input from
     them. Unlike native group norm, they are never rounded to a reduced-precision input dtype,
@@ -129,24 +274,21 @@ def group_norm_forward(
     Returns:
         Tuple[torch.Tensor, torch.Tensor, torch.Tensor]: The output, mean (N, G) and rstd (N, G).
     """
-    N, C = x.shape[:2]
-    xg = x.unflatten(1, (num_groups, C // num_groups))
-    dims = tuple(range(2, xg.dim()))
-    mean, var = sharded_var_mean(xg, dims, groups)
-    rstd = torch.rsqrt(var + eps)
-
-    out = ((xg - mean) * rstd).flatten(1, 2)
-    affine_shape = (1, C) + (1,) * (x.dim() - 2)
-    if weight is not None:
-        out = out * weight.view(affine_shape)
-    if bias is not None:
-        out = out + bias.view(affine_shape)
-
-    return (
-        out.to(x.dtype),
-        mean.view(N, num_groups),
-        rstd.view(N, num_groups),
+    mean, m2 = group_norm_stats(x, num_groups)
+    count = torch.full_like(mean, _group_numel(x, num_groups))
+    for group in groups:
+        count, mean, m2 = _merge_var_mean(count, mean, m2, group)
+    rstd = torch.rsqrt(m2 / count + eps)
+    out = group_norm_apply(
+        x,
+        mean,
+        rstd,
+        weight,
+        bias,
+        activation,
+        x.dtype if out_dtype is None else out_dtype,
     )
+    return out, mean, rstd
 
 
 def group_norm_backward(
@@ -158,35 +300,44 @@ def group_norm_backward(
     num_groups: int,
     output_mask: Sequence[bool],
     groups: List[dist.ProcessGroup],
+    bias: Optional[torch.Tensor] = None,
+    activation: Optional[str] = None,
 ) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor], Optional[torch.Tensor]]:
     """
-    Distributed equivalent of ``aten.native_group_norm_backward``. The weight and bias gradients
-    are local partial sums, to be summed across shards by gradient reduction (e.g., DistConvDDP).
+    Distributed equivalent of ``aten.native_group_norm_backward``, with an optional fused
+    activation (which requires the bias, if any). The weight and bias gradients are local partial
+    sums, to be summed across shards by gradient reduction (e.g., DistConvDDP).
     """
-    acc = _acc_dtype(x.dtype)
-    N, C = x.shape[:2]
-    xg = x.unflatten(1, (num_groups, C // num_groups)).to(acc)
-    dyg = grad_out.unflatten(1, (num_groups, C // num_groups)).to(acc)
-    stat_shape = (N, num_groups) + (1,) * (xg.dim() - 2)
-    rstd = rstd.view(stat_shape).to(acc)
-    xhat = (xg - mean.view(stat_shape).to(acc)) * rstd
-
-    grad_in = grad_weight = grad_bias = None
-    param_dtype = weight.dtype if weight is not None else x.dtype
+    sum_dxhat, sum_dxhat_xhat, grad_weight, grad_bias = group_norm_backward_sums(
+        grad_out,
+        x,
+        mean,
+        rstd,
+        weight,
+        bias,
+        activation,
+        output_mask,
+    )
+    grad_in = None
     if output_mask[0]:
-        dxhat = dyg
-        if weight is not None:
-            weight_shape = (num_groups, C // num_groups) + (1,) * (xg.dim() - 3)
-            dxhat = dxhat * weight.view(weight_shape)
-        dims = tuple(range(2, xg.dim()))
-        grad_in = _sharded_input_grad(dxhat, xhat, rstd, dims, groups)
-        grad_in = grad_in.flatten(1, 2).to(x.dtype)
-    param_dims = (0,) + tuple(range(3, xg.dim()))
-    if output_mask[1] and weight is not None:
-        grad_weight = (dyg * xhat).sum(dim=param_dims).flatten().to(param_dtype)
-    if output_mask[2]:
-        # The bias dtype is unknown here, so leave the cast to it to autograd
-        grad_bias = dyg.sum(dim=param_dims).flatten()
+        count = _group_numel(x, num_groups)
+        sums = torch.stack(
+            [sum_dxhat, sum_dxhat_xhat, torch.full_like(sum_dxhat, count)]
+        )
+        for group in groups:
+            dist.all_reduce(sums, group=group)
+        sum_dxhat, sum_dxhat_xhat, count = sums.unbind(0)
+        grad_in = group_norm_input_grad(
+            grad_out,
+            x,
+            mean,
+            rstd,
+            weight,
+            bias,
+            sum_dxhat / count,
+            sum_dxhat_xhat / count,
+            activation,
+        )
     return grad_in, grad_weight, grad_bias
 
 

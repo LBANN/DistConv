@@ -16,9 +16,9 @@ from distconv.distconv import infer_contiguous_format
 from distconv.norm import (
     group_norm_apply,
     group_norm_backward,
+    group_norm_backward_apply,
     group_norm_backward_sums,
     group_norm_forward,
-    group_norm_input_grad,
     group_norm_stats,
 )
 
@@ -26,7 +26,7 @@ PHASES = [
     group_norm_stats,
     group_norm_apply,
     group_norm_backward_sums,
-    group_norm_input_grad,
+    group_norm_backward_apply,
 ]
 
 
@@ -232,19 +232,18 @@ def test_decorator_and_phase_lookup(device):
 
 def float64_stats(x: torch.Tensor, num_groups: int):
     xg = x.unflatten(1, (num_groups, -1)).flatten(2).double()
-    mean = xg.mean(-1, keepdim=True)
-    m2 = (xg - mean).square().sum(-1)
-    return mean.squeeze(-1).float(), m2.float()
+    mean = xg.mean(-1)
+    var = (xg - mean.unsqueeze(-1)).square().mean(-1)
+    return mean.float(), var.float()
 
 
-def float64_apply(x, mean, rstd, weight, bias, activation, out_dtype):
+def float64_apply(x, mean, var, eps, weight, bias, activation, out_dtype):
     N, C = x.shape[:2]
     G = mean.size(1)
     stat_shape = (N, G) + (1,) * (x.dim() - 1)
+    rstd = torch.rsqrt(var.double() + eps)
     xg = x.unflatten(1, (G, C // G)).double()
-    y = (
-        (xg - mean.double().view(stat_shape)) * rstd.double().view(stat_shape)
-    ).flatten(1, 2)
+    y = ((xg - mean.double().view(stat_shape)) * rstd.view(stat_shape)).flatten(1, 2)
     shape = (1, C) + (1,) * (x.dim() - 2)
     if weight is not None:
         y = y * weight.double().view(shape)
@@ -252,48 +251,55 @@ def float64_apply(x, mean, rstd, weight, bias, activation, out_dtype):
         y = y + bias.double().view(shape)
     if activation == "relu":
         y = y.clamp_min(0)
-    return y.to(out_dtype).contiguous(memory_format=infer_contiguous_format(x))
+    y = y.to(out_dtype).contiguous(memory_format=infer_contiguous_format(x))
+    return y, rstd.float()
 
 
-def float64_backward_sums(
-    grad_out, x, mean, rstd, weight, bias, activation, output_mask
+def _double(t):
+    return None if t is None else t.double()
+
+
+def float64_backward_sums(grad_out, x, mean, rstd, weight, bias, activation):
+    means = group_norm_backward_sums.default(
+        *map(_double, (grad_out, x, mean, rstd, weight, bias)), activation
+    )
+    return tuple(m.float() for m in means)
+
+
+def float64_backward_apply(
+    grad_out,
+    x,
+    mean,
+    rstd,
+    weight,
+    bias,
+    mean_dxhat,
+    mean_dxhat_xhat,
+    activation,
+    output_mask,
 ):
-    args = (grad_out.double(), x.double(), mean.double(), rstd.double())
-    sums = group_norm_backward_sums.default(
-        *args,
-        None if weight is None else weight.double(),
-        None if bias is None else bias.double(),
+    dx, dw, db = group_norm_backward_apply.default(
+        *map(
+            _double,
+            (grad_out, x, mean, rstd, weight, bias, mean_dxhat, mean_dxhat_xhat),
+        ),
         activation,
         output_mask,
     )
-    out = [None if s is None else s.float() for s in sums]
-    if out[2] is not None:
-        out[2] = out[2].to(weight.dtype)
-    return tuple(out)
-
-
-def float64_input_grad(
-    grad_out, x, mean, rstd, weight, bias, mean_dxhat, mean_dxhat_xhat, activation
-):
-    dx = group_norm_input_grad.default(
-        grad_out.double(),
-        x.double(),
-        mean.double(),
-        rstd.double(),
-        None if weight is None else weight.double(),
-        None if bias is None else bias.double(),
-        mean_dxhat.double(),
-        mean_dxhat_xhat.double(),
-        activation,
-    )
-    return dx.to(x.dtype).contiguous(memory_format=infer_contiguous_format(x))
+    if dx is not None:
+        dx = dx.to(x.dtype).contiguous(memory_format=infer_contiguous_format(x))
+    if dw is not None:
+        dw = dw.to(weight.dtype)
+    if db is not None:
+        db = db.float()
+    return dx, dw, db
 
 
 FLOAT64_KERNELS = {
     group_norm_stats: float64_stats,
     group_norm_apply: float64_apply,
     group_norm_backward_sums: float64_backward_sums,
-    group_norm_input_grad: float64_input_grad,
+    group_norm_backward_apply: float64_backward_apply,
 }
 
 
@@ -382,19 +388,23 @@ def _(x, num_groups):
 def _op_apply(
     x: torch.Tensor,
     mean: torch.Tensor,
-    rstd: torch.Tensor,
+    var: torch.Tensor,
+    eps: float,
     weight: Optional[torch.Tensor],
     bias: Optional[torch.Tensor],
     activation: Optional[str],
     out_dtype: torch.dtype,
-) -> torch.Tensor:
+) -> tuple[torch.Tensor, torch.Tensor]:
     _compiled_calls["apply"] += 1
-    return group_norm_apply.default(x, mean, rstd, weight, bias, activation, out_dtype)
+    return group_norm_apply.default(
+        x, mean, var, eps, weight, bias, activation, out_dtype
+    )
 
 
 @_op_apply.register_fake
-def _(x, mean, rstd, weight, bias, activation, out_dtype):
-    return torch.empty_like(x, dtype=out_dtype)
+def _(x, mean, var, eps, weight, bias, activation, out_dtype):
+    out = torch.empty_like(x, dtype=out_dtype)
+    return out, torch.empty_like(var)
 
 
 @pytest.fixture
@@ -434,3 +444,41 @@ def test_compile_with_custom_kernel(parallel_strategy_unsharded, device):
         torch._dynamo.reset()
     # The custom kernels ran inside the compiled graph on every call
     assert _compiled_calls == Counter(stats=2, apply=2)
+
+
+def test_unsharded_phases_run_back_to_back(device):
+    """Unsharded, the statistics and reductions pass from one phase to the next unchanged."""
+    passed = {}
+
+    def stats(x, num_groups):
+        passed["stats"] = group_norm_stats.default(x, num_groups)
+        return passed["stats"]
+
+    def apply(x, mean, var, *args):
+        assert mean is passed["stats"][0] and var is passed["stats"][1]
+        return group_norm_apply.default(x, mean, var, *args)
+
+    def backward_sums(*args):
+        passed["backward_sums"] = group_norm_backward_sums.default(*args)
+        return passed["backward_sums"]
+
+    def backward_apply(grad_out, x, mean, rstd, weight, bias, m1, m2, *args):
+        assert m1 is passed["backward_sums"][0] and m2 is passed["backward_sums"][1]
+        return group_norm_backward_apply.default(
+            grad_out, x, mean, rstd, weight, bias, m1, m2, *args
+        )
+
+    x = make_input(device).detach()
+    weight = torch.randn(8, device=device)
+    impls = (stats, apply, backward_sums, backward_apply)
+    handles = [p.register(impl) for p, impl in zip(PHASES, impls)]
+    try:
+        y, mean, rstd = group_norm_forward(x, weight, None, 2, 1e-5, [])
+        grads = group_norm_backward(
+            torch.randn_like(y), x, mean, rstd, weight, 2, [True, True, True], []
+        )
+    finally:
+        for handle in handles:
+            handle.remove()
+    assert mean is passed["stats"][0]
+    assert all(g is not None for g in grads[:2])

@@ -894,6 +894,42 @@ class DCTensor(torch.Tensor):
         return _FromTensor.apply(tensor, parallel_strategy)
 
     @classmethod
+    def replicate_to_shard(
+        cls, tensor: torch.Tensor, parallel_strategy: ParallelStrategy
+    ) -> "DCTensor":
+        """
+        Create a sharded DCTensor from a replicated tensor.
+        Unlike DCTensor.distribute, this method supports non-leaf tensors
+        and preserves the autograd graph.
+
+        Args:
+            tensor (torch.Tensor): The replicated tensor.
+            parallel_strategy (ParallelStrategy): The parallel strategy for distributing the tensor.
+
+        Returns:
+            DCTensor: A new instance of DCTensor.
+        """
+        # Preserve memory format through redistribution
+        memory_format = infer_contiguous_format(tensor)
+        device_mesh = parallel_strategy.device_mesh[
+            parallel_strategy.distconv_dim_names
+        ]
+        placements = [Shard(i) for i in parallel_strategy.shard_dim]
+        dtensor = DTensor.from_local(
+            tensor,
+            device_mesh=device_mesh,
+            placements=[Replicate()] * device_mesh.ndim,
+        ).redistribute(
+            device_mesh=device_mesh,
+            placements=placements,
+        )
+        local_tensor = dtensor.to_local()
+        # DTensor may not preserve memory format, so convert back if needed
+        if memory_format != torch.contiguous_format:
+            local_tensor = local_tensor.contiguous(memory_format=memory_format)
+        return _FromTensor.apply(local_tensor, parallel_strategy)
+
+    @classmethod
     def distribute(
         cls, tensor: torch.Tensor, parallel_strategy: ParallelStrategy
     ) -> "DCTensor":

@@ -296,7 +296,17 @@ def group_norm_forward(
 
     Returns:
         Tuple[torch.Tensor, torch.Tensor, torch.Tensor]: The output, mean (N, G) and rstd (N, G).
+
+    Raises:
+        RuntimeError: If the number of channels is not divisible by ``num_groups``.
     """
+    # aten.group_norm checks this, but a direct call to aten.native_group_norm reaches the handler
+    # without the check, and a custom stats kernel need not make it
+    if x.size(1) % num_groups != 0:
+        raise RuntimeError(
+            f"DistConv: expected the number of channels ({x.size(1)}) to be divisible by "
+            f"num_groups ({num_groups})"
+        )
     mean, var = group_norm_stats(x, num_groups)
     if groups:
         local_count = _group_numel(x, num_groups)
@@ -402,7 +412,6 @@ def distconv_group_norm_forward(
     out, mean, rstd = group_norm_forward(
         torch_tensor, weight, bias, num_groups, eps, groups
     )
-    out = out.contiguous(memory_format=infer_contiguous_format(torch_tensor))
     return DCTensor(out, parallel_strategy), mean, rstd
 
 
@@ -438,9 +447,6 @@ def distconv_group_norm_backward(
         groups,
     )
     if grad_in is not None:
-        grad_in = grad_in.contiguous(
-            memory_format=infer_contiguous_format(torch_tensor)
-        )
         grad_in = DCTensor(grad_in, parallel_strategy)
     return grad_in, grad_weight, grad_bias
 

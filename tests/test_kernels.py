@@ -482,3 +482,36 @@ def test_unsharded_phases_run_back_to_back(device):
             handle.remove()
     assert mean is passed["stats"][0]
     assert all(g is not None for g in grads[:2])
+
+
+@pytest.mark.parametrize(
+    "memory_format", [torch.contiguous_format, torch.channels_last_3d]
+)
+def test_default_phases_keep_memory_format(
+    parallel_strategy: ParallelStrategy, device: torch.device, memory_format
+):
+    # The handlers rely on the phases returning the output and input gradient in the input's
+    # memory format
+    x = make_input(device, memory_format)
+    weight = torch.randn(8, device=device)
+    groups = parallel_strategy.shard_groups()
+    y, mean, rstd = group_norm_forward(x, weight, None, 2, 1e-5, groups)
+    grad_in, _, _ = group_norm_backward(
+        torch.randn_like(y), x, mean, rstd, weight, 2, [True, True, True], groups
+    )
+    assert y.is_contiguous(memory_format=memory_format)
+    assert grad_in.is_contiguous(memory_format=memory_format)
+
+
+def test_channels_not_divisible_by_groups(device: torch.device):
+    # Called directly, without aten.group_norm's check; a custom stats kernel that skips the
+    # check must not reach the cross-shard merge with a wrong element count
+    x = torch.randn(2, 6, 4, 4, 4, device=device)
+    handle = group_norm_stats.register(
+        lambda x, g: (x.new_zeros(x.size(0), g), x.new_ones(x.size(0), g))
+    )
+    try:
+        with pytest.raises(RuntimeError, match="divisible by num_groups"):
+            group_norm_forward(x, None, None, 4, 1e-5, [])
+    finally:
+        handle.remove()

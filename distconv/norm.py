@@ -46,27 +46,60 @@ def _acc_dtype(dtype: torch.dtype) -> torch.dtype:
 
 
 def _merge_var_mean(
-    count: torch.Tensor, mean: torch.Tensor, m2: torch.Tensor, group: dist.ProcessGroup
-) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    mean: torch.Tensor,
+    var: torch.Tensor,
+    local_count: int,
+    groups: List[dist.ProcessGroup],
+) -> Tuple[torch.Tensor, torch.Tensor]:
     """
-    Combine per-shard (count, mean, M2) statistics across a process group using the parallel
-    variance algorithm of Chan et al., which avoids the cancellation of a sum/sum-of-squares
-    reduction.
+    Combine local means and biased variances over ``local_count`` elements each across the shards
+    of all ``groups``. Within each group, the per-shard (count, mean, M2) statistics are combined
+    with the parallel variance algorithm of Chan et al., which avoids the cancellation of a
+    sum/sum-of-squares reduction. An empty shard contributes nothing (its statistics are NaN).
+
+    Returns:
+        Tuple[torch.Tensor, torch.Tensor]: The global mean and biased variance.
     """
-    stats = torch.stack([count, mean, m2])
-    gathered = [torch.empty_like(stats) for _ in range(dist.get_world_size(group))]
-    dist.all_gather(gathered, stats, group=group)
-    counts, means, m2s = torch.stack(gathered).unbind(1)
+    count = torch.full_like(mean, local_count)
+    m2 = var * local_count
+    for group in groups:
+        stats = torch.stack([count, mean, m2])
+        gathered = [torch.empty_like(stats) for _ in range(dist.get_world_size(group))]
+        dist.all_gather(gathered, stats, group=group)
+        counts, means, m2s = torch.stack(gathered).unbind(1)
 
-    # Empty shards have NaN statistics and must not contribute
-    nonempty = counts > 0
-    means = torch.where(nonempty, means, 0)
-    m2s = torch.where(nonempty, m2s, 0)
+        # Empty shards have NaN statistics and must not contribute
+        nonempty = counts > 0
+        means = torch.where(nonempty, means, 0)
+        m2s = torch.where(nonempty, m2s, 0)
 
-    total = counts.sum(0)
-    mean = (counts * means).sum(0) / total
-    m2 = m2s.sum(0) + (counts * (means - mean).square()).sum(0)
-    return total, mean, m2
+        count = counts.sum(0)
+        mean = (counts * means).sum(0) / count
+        m2 = m2s.sum(0) + (counts * (means - mean).square()).sum(0)
+    return mean, m2 / count
+
+
+def _merge_means(
+    means: Sequence[torch.Tensor], local_count: int, groups: List[dist.ProcessGroup]
+) -> Tuple[torch.Tensor, ...]:
+    """
+    Combine local means over ``local_count`` elements each across the shards of all ``groups``,
+    as sums weighted by the local counts, in a single all-reduce per group. An empty shard
+    contributes nothing (its means are NaN).
+
+    Returns:
+        Tuple[torch.Tensor, ...]: The global means, in the order of ``means``.
+    """
+    if local_count > 0:
+        sums = torch.stack(
+            [m * local_count for m in means] + [torch.full_like(means[0], local_count)]
+        )
+    else:
+        sums = means[0].new_zeros((len(means) + 1,) + means[0].shape)
+    for group in groups:
+        dist.all_reduce(sums, group=group)
+    *totals, count = sums.unbind(0)
+    return tuple(total / count for total in totals)
 
 
 def _grouped(x: torch.Tensor, num_groups: int) -> torch.Tensor:
@@ -309,12 +342,7 @@ def group_norm_forward(
         )
     mean, var = group_norm_stats(x, num_groups)
     if groups:
-        local_count = _group_numel(x, num_groups)
-        count = torch.full_like(mean, local_count)
-        m2 = var * local_count
-        for group in groups:
-            count, mean, m2 = _merge_var_mean(count, mean, m2, group)
-        var = m2 / count
+        mean, var = _merge_var_mean(mean, var, _group_numel(x, num_groups), groups)
     out, rstd = group_norm_apply(
         x,
         mean,
@@ -351,27 +379,9 @@ def group_norm_backward(
             grad_out, x, mean, rstd, weight, bias, activation
         )
         if groups:
-            # Combine the means as sums weighted by the local counts. An empty shard contributes
-            # nothing (its means are NaN).
-            local_count = _group_numel(x, num_groups)
-            if local_count > 0:
-                sums = torch.stack(
-                    [
-                        mean_dxhat * local_count,
-                        mean_dxhat_xhat * local_count,
-                        torch.full_like(mean_dxhat, local_count),
-                    ]
-                )
-            else:
-                sums = torch.zeros(
-                    (3,) + mean_dxhat.shape,
-                    dtype=mean_dxhat.dtype,
-                    device=mean_dxhat.device,
-                )
-            for group in groups:
-                dist.all_reduce(sums, group=group)
-            sum_dxhat, sum_dxhat_xhat, count = sums.unbind(0)
-            mean_dxhat, mean_dxhat_xhat = sum_dxhat / count, sum_dxhat_xhat / count
+            mean_dxhat, mean_dxhat_xhat = _merge_means(
+                (mean_dxhat, mean_dxhat_xhat), _group_numel(x, num_groups), groups
+            )
     return group_norm_backward_apply(
         grad_out,
         x,

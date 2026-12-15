@@ -288,10 +288,11 @@ def float64_backward_apply(
     )
     if dx is not None:
         dx = dx.to(x.dtype).contiguous(memory_format=infer_contiguous_format(x))
+    acc = torch.promote_types(x.dtype, torch.float32)
     if dw is not None:
-        dw = dw.to(weight.dtype)
+        dw = dw.to(acc)
     if db is not None:
-        db = db.float()
+        db = db.to(acc)
     return dx, dw, db
 
 
@@ -515,3 +516,17 @@ def test_channels_not_divisible_by_groups(device: torch.device):
             group_norm_forward(x, None, None, 4, 1e-5, [])
     finally:
         handle.remove()
+
+
+def test_parameter_gradients_in_accumulation_dtype(device: torch.device):
+    # The local partial parameter gradients stay in float32 for reduced-precision parameters, so
+    # that they can be reduced across shards before rounding; autograd casts them
+    x = make_input(device).to(torch.bfloat16)
+    weight = torch.randn(8, device=device, dtype=torch.bfloat16)
+    bias = torch.randn(8, device=device, dtype=torch.bfloat16)
+    y, mean, rstd = group_norm_forward(x, weight, bias, 2, 1e-5, [])
+    _, grad_weight, grad_bias = group_norm_backward(
+        torch.randn_like(y), x, mean, rstd, weight, 2, [True, True, True], [], bias=bias
+    )
+    assert grad_weight.dtype == torch.float32
+    assert grad_bias.dtype == torch.float32

@@ -12,13 +12,14 @@ each group in turn. Since the combination is associative, reducing one mesh dime
 exact. The third section registers the DCTensor handlers that invoke these functions.
 
 Precision: the output and input gradient have the input dtype, and the parameter gradients have
-the parameter dtype, as in native PyTorch. The computation and the statistics saved for the
-backward pass are in at least float32 for any combination of dtypes, on every device. Native
-PyTorch rounds the saved statistics to a reduced-precision input dtype in some cases (depending on
-the op, device, and affine parameters), which corrupts the gradients when the variance is small
-relative to the mean, so results are at least as accurate as native and may differ from it within
-reduced-precision tolerance. Native PyTorch also rejects some mixed-dtype combinations that are
-supported here.
+the parameter dtype, as in native PyTorch (group_norm_backward returns the local partial parameter
+gradients in at least float32, and autograd casts them to the parameter dtype). The computation
+and the statistics saved for the backward pass are in at least float32 for any combination of
+dtypes, on every device. Native PyTorch rounds the saved statistics to a reduced-precision input
+dtype in some cases (depending on the op, device, and affine parameters), which corrupts the
+gradients when the variance is small relative to the mean, so results are at least as accurate as
+native and may differ from it within reduced-precision tolerance. Native PyTorch also rejects some
+mixed-dtype combinations that are supported here.
 """
 
 import inspect
@@ -276,9 +277,11 @@ def group_norm_backward_apply(
 
     Returns:
         Tuple: The input gradient (input dtype and memory format; None unless
-        ``output_mask[0]``), and the local partial weight gradient (C, weight dtype; None unless
-        ``output_mask[1]`` and there is a weight) and bias gradient (C, at least float32 and cast
-        by autograd; None unless ``output_mask[2]``).
+        ``output_mask[0]``), and the local partial weight gradient (None unless
+        ``output_mask[1]`` and there is a weight) and bias gradient (None unless
+        ``output_mask[2]``). Both are (C,) in the accumulation dtype (at least float32), so that
+        they can be reduced across shards before rounding; autograd casts them to the parameter
+        dtype.
     """
     rstd, xhat, dyg, dxhat = _backward_terms(
         grad_out, x, mean, rstd, weight, bias, activation
@@ -297,7 +300,7 @@ def group_norm_backward_apply(
         )
     param_dims = (0,) + tuple(range(3, xhat.dim()))
     if output_mask[1] and weight is not None:
-        grad_weight = (dyg * xhat).sum(dim=param_dims).flatten().to(weight.dtype)
+        grad_weight = (dyg * xhat).sum(dim=param_dims).flatten()
     if output_mask[2]:
         grad_bias = dyg.sum(dim=param_dims).flatten()
     return grad_in, grad_weight, grad_bias

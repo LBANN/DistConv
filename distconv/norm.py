@@ -243,7 +243,9 @@ def group_norm_backward_sums(
     """
     Local reductions for the input gradient (the ``group_norm.backward_sums`` phase), where
     ``dxhat`` is the gradient with respect to the normalized input and ``xhat`` the normalized
-    input. Called only if the input gradient is required.
+    input. Called only if the input gradient is required. ``bias`` is needed only for the gate of
+    the fused activation; aten's group norm backward does not receive it, so the aten handler
+    passes None for both ``bias`` and ``activation``.
 
     Returns:
         Tuple[torch.Tensor, torch.Tensor]: The means of ``dxhat`` and ``dxhat * xhat`` over the
@@ -254,7 +256,9 @@ def group_norm_backward_sums(
         grad_out, x, mean, rstd, weight, bias, activation
     )
     dims = tuple(range(2, xhat.dim()))
-    return dxhat.mean(dim=dims), (dxhat * xhat).mean(dim=dims)
+    # dxhat has the weight dtype if it is wider than the accumulation dtype
+    acc = _acc_dtype(x.dtype)
+    return dxhat.mean(dim=dims).to(acc), (dxhat * xhat).mean(dim=dims).to(acc)
 
 
 @kernels.phase("group_norm.backward_apply")
@@ -273,15 +277,17 @@ def group_norm_backward_apply(
     """
     Gradients with respect to the input and the affine parameters (the
     ``group_norm.backward_apply`` phase), given the global means of ``dxhat`` and
-    ``dxhat * xhat`` over each group (None unless ``output_mask[0]``).
+    ``dxhat * xhat`` over each group (None unless ``output_mask[0]``). As in
+    ``group_norm.backward_sums``, ``bias`` is needed only for the gate of the fused activation and
+    is None on the aten path.
 
     Returns:
         Tuple: The input gradient (input dtype and memory format; None unless
         ``output_mask[0]``), and the local partial weight gradient (None unless
         ``output_mask[1]`` and there is a weight) and bias gradient (None unless
-        ``output_mask[2]``). Both are (C,) in the accumulation dtype (at least float32), so that
-        they can be reduced across shards before rounding; autograd casts them to the parameter
-        dtype.
+        ``output_mask[2]``). Both are (C,) in the accumulation dtype (at least float32), as
+        fused kernels accumulate them. The caller casts them to the parameter dtype; on the aten
+        path autograd does so on each shard, before the gradients are reduced across shards.
     """
     rstd, xhat, dyg, dxhat = _backward_terms(
         grad_out, x, mean, rstd, weight, bias, activation

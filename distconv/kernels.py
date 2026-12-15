@@ -117,7 +117,7 @@ class Phase:
         whose predicate accepts them, or the default.
         """
         if not _defaults_only:
-            for entry in self._entries:
+            for entry in tuple(self._entries):
                 if entry.predicate is None or entry.predicate(*args, **kwargs):
                     return entry.impl
         return self.default
@@ -139,13 +139,19 @@ class Phase:
             impl (Callable, optional): The kernel, called with the phase's arguments.
             predicate (Callable, optional): Called with the phase's arguments; the kernel is used
                 only if it returns True. None accepts every call.
-            priority (float): Kernels with higher priority are tried first. Defaults to 0.
+            priority (float): Kernels with higher priority are tried first. Defaults to 0. Must
+                not be NaN.
             name (str, optional): A name for diagnostics. Defaults to the kernel's qualified
                 name.
 
         Returns:
             KernelHandle: A handle for removing the kernel, or a decorator if ``impl`` is None.
+
+        Raises:
+            ValueError: If ``priority`` is NaN.
         """
+        if math.isnan(priority):
+            raise ValueError("DistConv: kernel priority must not be NaN")
 
         def register(impl: Callable) -> KernelHandle:
             entry = _Entry(
@@ -176,8 +182,9 @@ class Phase:
         self, impl: Callable, predicate: Optional[Callable] = None
     ) -> Generator[KernelHandle, None, None]:
         """
-        Context manager registering a kernel with a priority above all others for its duration
-        (e.g., for tests and experiments).
+        Context manager registering a kernel with infinite priority for its duration (e.g., for
+        tests and experiments). It is tried before every kernel of finite priority and every
+        kernel of infinite priority registered before it.
         """
         handle = self.register(impl, predicate=predicate, priority=math.inf)
         try:

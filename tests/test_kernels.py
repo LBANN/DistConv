@@ -9,6 +9,7 @@ import torch
 import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
+from torch._inductor.compile_fx import compile_fx, compile_fx_inner
 from utils import cleanup_parallel_strategy, fp32_allclose
 
 from distconv import DCTensor, ParallelStrategy, kernels
@@ -126,21 +127,27 @@ def test_predicate_decline_uses_default(parallel_strategy, device):
 def test_providers_coexist_by_predicate(parallel_strategy, device, memory_format):
     """One provider serves channels-last inputs and another contiguous ones."""
 
-    def is_channels_last(x, *args, **kwargs):
-        return x.is_contiguous(memory_format=torch.channels_last_3d)
+    def input_of(p, args):
+        # The backward phases take grad_out first and the input second
+        return args[1] if p in (group_norm_backward_sums, group_norm_backward_apply) else args[0]
 
-    def is_contiguous(x, *args, **kwargs):
-        return x.is_contiguous()
+    def is_channels_last(p):
+        return lambda *args: input_of(p, args).is_contiguous(
+            memory_format=torch.channels_last_3d
+        )
+
+    def is_contiguous(p):
+        return lambda *args: input_of(p, args).is_contiguous()
 
     cl_counts, contig_counts = Counter(), Counter()
     handles = []
     for p in PHASES:
         handles.append(
-            p.register(counting(p, cl_counts), predicate=is_channels_last, name="cl")
+            p.register(counting(p, cl_counts), predicate=is_channels_last(p), name="cl")
         )
         handles.append(
             p.register(
-                counting(p, contig_counts), predicate=is_contiguous, name="contig"
+                counting(p, contig_counts), predicate=is_contiguous(p), name="contig"
             )
         )
     try:
@@ -198,6 +205,59 @@ def test_selection_order(device):
         hb.remove()
     hb.remove()  # Removing twice has no effect
     assert phase.select(x, 2) is phase.default
+
+
+def test_override_and_infinite_priority(device):
+    phase = group_norm_stats
+    x = torch.randn(2, 4, 8, device=device)
+
+    def a(*args):
+        pass
+
+    def b(*args):
+        pass
+
+    with phase.override(a):
+        # A later kernel of infinite priority is tried first, as documented
+        hb = phase.register(b, priority=float("inf"))
+        try:
+            assert phase.select(x, 2) is b
+        finally:
+            hb.remove()
+        assert phase.select(x, 2) is a
+
+
+def test_nan_priority_rejected():
+    with pytest.raises(ValueError, match="NaN"):
+        group_norm_stats.register(lambda *args: None, priority=float("nan"))
+    assert group_norm_stats.kernels() == []
+
+
+def test_predicate_removing_its_kernel(device):
+    """A one-shot kernel that removes itself during selection does not skip the next kernel."""
+    phase = group_norm_stats
+    x = torch.randn(2, 4, 8, device=device)
+
+    def b(*args):
+        pass
+
+    def c(*args):
+        pass
+
+    def remove_self(*args):
+        ha.remove()
+        return False
+
+    hc = phase.register(c, name="c")
+    hb = phase.register(b, name="b")
+    ha = phase.register(lambda *args: None, predicate=remove_self, name="a")
+    try:
+        assert phase.kernels() == ["a", "b", "c"]
+        assert phase.select(x, 2) is b
+        assert phase.kernels() == ["b", "c"]
+    finally:
+        for handle in (ha, hb, hc):
+            handle.remove()
 
 
 def test_decorator_and_phase_lookup(device):
@@ -425,7 +485,18 @@ def test_compile_with_custom_kernel(parallel_strategy_unsharded, device):
     torch._dynamo.reset()
     torch.manual_seed(123)
     norm = nn.GroupNorm(2, 8).to(device)
-    compiled = torch.compile(deepcopy(norm), backend="inductor", fullgraph=True)
+    # Inductor, recording the ops of the graphs it compiles (after AOT autograd, so below the
+    # DCTensor handlers)
+    graph_ops = set()
+
+    def inner_compile(gm, example_inputs, **kwargs):
+        graph_ops.update(n.target for n in gm.graph.nodes if n.op == "call_function")
+        return compile_fx_inner(gm, example_inputs, **kwargs)
+
+    def backend(gm, example_inputs):
+        return compile_fx(gm, example_inputs, inner_compile=inner_compile)
+
+    compiled = torch.compile(deepcopy(norm), backend=backend, fullgraph=True)
     x = make_input(device)
     expected = run_group_norm(norm, x, parallel_strategy)
 
@@ -443,7 +514,9 @@ def test_compile_with_custom_kernel(parallel_strategy_unsharded, device):
         for handle in handles:
             handle.remove()
         torch._dynamo.reset()
-    # The custom kernels ran inside the compiled graph on every call
+    # The custom kernels are ops of the compiled graph, and ran on every call
+    assert torch.ops.distconv_test_registry.gn_stats.default in graph_ops
+    assert torch.ops.distconv_test_registry.gn_apply.default in graph_ops
     assert _compiled_calls == Counter(stats=2, apply=2)
 
 
@@ -486,14 +559,20 @@ def test_unsharded_phases_run_back_to_back(device):
 
 
 @pytest.mark.parametrize(
-    "memory_format", [torch.contiguous_format, torch.channels_last_3d]
+    "shape,memory_format",
+    [
+        ((2, 8, 16, 8, 4), torch.contiguous_format),
+        ((2, 8, 16, 8, 4), torch.channels_last_3d),
+        ((2, 8, 16, 8), torch.contiguous_format),
+        ((2, 8, 16, 8), torch.channels_last),
+    ],
 )
 def test_default_phases_keep_memory_format(
-    parallel_strategy: ParallelStrategy, device: torch.device, memory_format
+    parallel_strategy: ParallelStrategy, device: torch.device, shape, memory_format
 ):
     # The handlers rely on the phases returning the output and input gradient in the input's
     # memory format
-    x = make_input(device, memory_format)
+    x = torch.randn(shape, device=device).contiguous(memory_format=memory_format)
     weight = torch.randn(8, device=device)
     groups = parallel_strategy.shard_groups()
     y, mean, rstd = group_norm_forward(x, weight, None, 2, 1e-5, groups)
@@ -519,8 +598,8 @@ def test_channels_not_divisible_by_groups(device: torch.device):
 
 
 def test_parameter_gradients_in_accumulation_dtype(device: torch.device):
-    # The local partial parameter gradients stay in float32 for reduced-precision parameters, so
-    # that they can be reduced across shards before rounding; autograd casts them
+    # The local partial parameter gradients are in the accumulation dtype for reduced-precision
+    # parameters (autograd casts them to the parameter dtype)
     x = make_input(device).to(torch.bfloat16)
     weight = torch.randn(8, device=device, dtype=torch.bfloat16)
     bias = torch.randn(8, device=device, dtype=torch.bfloat16)
@@ -530,3 +609,13 @@ def test_parameter_gradients_in_accumulation_dtype(device: torch.device):
     )
     assert grad_weight.dtype == torch.float32
     assert grad_bias.dtype == torch.float32
+
+
+def test_backward_sums_in_accumulation_dtype(device: torch.device):
+    # A weight wider than the accumulation dtype does not widen the reductions
+    x = make_input(device)
+    weight = torch.randn(8, device=device, dtype=torch.float64)
+    mean, var = group_norm_stats(x, 2)
+    _, rstd = group_norm_apply(x, mean, var, 1e-5, weight, None, None, x.dtype)
+    sums = group_norm_backward_sums(torch.randn_like(x), x, mean, rstd, weight, None, None)
+    assert all(s.dtype == torch.float32 for s in sums)

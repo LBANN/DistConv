@@ -2,12 +2,13 @@ from copy import deepcopy
 
 import pytest
 import torch
+import torch.distributed as dist
 import torch.nn as nn
 import torch.nn.functional as F
 from utils import cleanup_parallel_strategy, fp32_allclose
 
 from distconv import DCTensor, DistConvDDP, ParallelStrategy
-from distconv.norm import group_norm_forward
+from distconv.norm import group_norm_backward, group_norm_forward
 
 
 @pytest.fixture(scope="module")
@@ -120,6 +121,85 @@ def test_group_norm_uneven(parallel_strategy: ParallelStrategy, device: torch.de
     x = make_input([2, 8, 10, 16], device)
     norm = nn.GroupNorm(2, 8).to(device)
     check_against_reference(norm, x, parallel_strategy)
+
+
+def test_group_norm_empty_shard(
+    parallel_strategy: ParallelStrategy, device: torch.device
+):
+    # 3 splits into (1, 1, 1, 0), so one shard is empty. F.group_norm rejects an empty DCTensor
+    # (whose shape is local) before dispatch, so this tests the distributed functions directly.
+    x = make_input([2, 8, 3, 16], device)
+    weight = torch.randn(8, device=device, requires_grad=True)
+    bias = torch.randn(8, device=device, requires_grad=True)
+    ref_y = F.group_norm(x, 2, weight, bias)
+    grad_y = torch.randn_like(ref_y)
+    ref_y.backward(grad_y)
+
+    rank, world = dist.get_rank(), dist.get_world_size()
+    local_x = x.detach().tensor_split(world, dim=2)[rank]
+    local_grad = grad_y.tensor_split(world, dim=2)[rank]
+    groups = parallel_strategy.shard_groups()
+    y, mean, rstd = group_norm_forward(local_x, weight, bias, 2, 1e-5, groups)
+    grad_in, grad_weight, grad_bias = group_norm_backward(
+        local_grad, local_x, mean, rstd, weight, 2, [True, True, True], groups
+    )
+    dist.all_reduce(grad_weight)
+    dist.all_reduce(grad_bias)
+    assert fp32_allclose(y, ref_y.detach().tensor_split(world, dim=2)[rank])
+    assert fp32_allclose(grad_in, x.grad.tensor_split(world, dim=2)[rank])
+    assert fp32_allclose(grad_weight, weight.grad)
+    assert fp32_allclose(grad_bias, bias.grad)
+
+
+MERGE_TOLERANCES = {
+    torch.float64: dict(rtol=1e-10, atol=1e-10),
+    torch.float32: dict(rtol=1e-3, atol=1e-4),
+    torch.bfloat16: dict(rtol=2e-2, atol=2e-2),
+}
+
+
+@pytest.mark.parametrize("dtype", list(MERGE_TOLERANCES))
+@pytest.mark.parametrize("spatial", [(5, 7), (3, 1), (1, 1)])
+def test_group_norm_2d_merge(
+    parallel_strategy_2d: ParallelStrategy,
+    spatial,
+    dtype: torch.dtype,
+    device: torch.device,
+):
+    # Statistics merged over a 2x2 mesh, against a float64 reference. (3, 1) leaves a mesh column
+    # empty and (1, 1) leaves data on one rank only; F.group_norm rejects an empty DCTensor before
+    # dispatch, so this tests the distributed functions directly. The large mean tests the
+    # cancellation in the merges.
+    parallel_strategy_2d.shard_dim = (2, 3)
+    x = (torch.randn(2, 8, *spatial, device=device) * 2 + 100).to(dtype)
+    weight = torch.randn(8, device=device, dtype=dtype)
+    bias = torch.randn(8, device=device, dtype=dtype)
+    grad_y = torch.randn_like(x)
+
+    ref_x = x.double().requires_grad_()
+    ref_w = weight.double().requires_grad_()
+    ref_b = bias.double().requires_grad_()
+    ref_y = F.group_norm(ref_x, 2, ref_w, ref_b)
+    ref_y.backward(grad_y.double())
+
+    groups = parallel_strategy_2d.shard_groups()
+    local_x = local_shard(x, parallel_strategy_2d)
+    local_grad = local_shard(grad_y, parallel_strategy_2d)
+    y, mean, rstd = group_norm_forward(local_x, weight, bias, 2, 1e-5, groups)
+    grad_in, grad_weight, grad_bias = group_norm_backward(
+        local_grad, local_x, mean, rstd, weight, 2, [True, True, True], groups
+    )
+    dist.all_reduce(grad_weight)
+    dist.all_reduce(grad_bias)
+
+    def check(actual, expected):
+        assert actual.dtype == dtype
+        assert torch.allclose(actual.double(), expected, **MERGE_TOLERANCES[dtype])
+
+    check(y, local_shard(ref_y, parallel_strategy_2d))
+    check(grad_in, local_shard(ref_x.grad, parallel_strategy_2d))
+    check(grad_weight.to(dtype), ref_w.grad)
+    check(grad_bias.to(dtype), ref_b.grad)
 
 
 @pytest.mark.parametrize(
